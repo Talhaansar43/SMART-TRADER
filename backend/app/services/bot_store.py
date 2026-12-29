@@ -47,6 +47,14 @@ CREATE TABLE IF NOT EXISTS events (
     message TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
+CREATE TABLE IF NOT EXISTS equity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    time TEXT NOT NULL,
+    equity REAL NOT NULL,
+    cash REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_equity_run ON equity(run_id, id);
 """
 
 TRADE_COLUMNS = (
@@ -149,17 +157,56 @@ class BotStore:
         with closing(self._connect()) as conn:
             return int(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])
 
-    def list_trades(self, limit: int, run_id: int | None = None) -> list[dict[str, Any]]:
-        """Newest first."""
-        query = f"SELECT {TRADE_COLUMNS} FROM trades"
+    def trade_count_on_utc_day(self, run_id: int, utc_day: str) -> int:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM trades WHERE run_id = ? AND substr(created_at, 1, 10) = ?",
+                (run_id, utc_day),
+            ).fetchone()
+            return int(row[0])
+
+    @staticmethod
+    def _trade_filter(run_id: int | None, side: str | None, asset_type: str | None, symbol: str | None) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
         params: list[Any] = []
         if run_id is not None:
-            query += " WHERE run_id = ?"
+            clauses.append("run_id = ?")
             params.append(run_id)
-        query += " ORDER BY id DESC LIMIT ?"
-        params.append(limit)
+        if side:
+            clauses.append("side = ?")
+            params.append(side)
+        if asset_type:
+            clauses.append("asset_type = ?")
+            params.append(asset_type)
+        if symbol:
+            escaped = symbol.upper().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("symbol LIKE ? ESCAPE '\\'")
+            params.append(f"%{escaped}%")
+        return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+    def list_trades(
+        self,
+        limit: int,
+        run_id: int | None = None,
+        side: str | None = None,
+        asset_type: str | None = None,
+        symbol: str | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Newest first."""
+        where, params = self._trade_filter(run_id, side, asset_type, symbol)
         with closing(self._connect()) as conn:
-            return [_trade_row(row) for row in conn.execute(query, params)]
+            rows = conn.execute(
+                f"SELECT {TRADE_COLUMNS} FROM trades{where} ORDER BY id DESC LIMIT ? OFFSET ?", [*params, limit, offset]
+            )
+            return [_trade_row(row) for row in rows]
+
+    def count_trades(
+        self, run_id: int | None = None, side: str | None = None, asset_type: str | None = None, symbol: str | None = None
+    ) -> int:
+        where, params = self._trade_filter(run_id, side, asset_type, symbol)
+        with closing(self._connect()) as conn:
+            return int(conn.execute(f"SELECT COUNT(*) FROM trades{where}", params).fetchone()[0])
 
     def list_events(self, run_id: int, limit: int) -> list[dict[str, str]]:
         """The latest `limit` events, newest first."""
@@ -172,13 +219,15 @@ class BotStore:
     def closed_trade_stats(self, run_id: int) -> dict[str, Any]:
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT realized_pnl FROM trades WHERE run_id = ? AND side = 'SELL' AND realized_pnl IS NOT NULL",
+                "SELECT symbol, realized_pnl FROM trades WHERE run_id = ? AND side = 'SELL' AND realized_pnl IS NOT NULL",
                 (run_id,),
             ).fetchall()
             total_trades = conn.execute("SELECT COUNT(*) FROM trades WHERE run_id = ?", (run_id,)).fetchone()[0]
         pnls = [row["realized_pnl"] for row in rows]
         wins = [pnl for pnl in pnls if pnl > 0]
         losses = [pnl for pnl in pnls if pnl <= 0]
+        best = max(rows, key=lambda row: row["realized_pnl"], default=None)
+        worst = min(rows, key=lambda row: row["realized_pnl"], default=None)
         return {
             "trades": int(total_trades),
             "closed": len(pnls),
@@ -187,4 +236,68 @@ class BotStore:
             "winRate": len(wins) / len(pnls) if pnls else None,
             "avgWin": sum(wins) / len(wins) if wins else None,
             "avgLoss": sum(losses) / len(losses) if losses else None,
+            "profitFactor": sum(wins) / abs(sum(losses)) if wins and sum(losses) < 0 else None,
+            "best": {"symbol": best["symbol"], "pnl": best["realized_pnl"]} if best else None,
+            "worst": {"symbol": worst["symbol"], "pnl": worst["realized_pnl"]} if worst else None,
         }
+
+    def add_equity(self, run_id: int, time: str, equity: float, cash: float) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("INSERT INTO equity (run_id, time, equity, cash) VALUES (?, ?, ?, ?)", (run_id, time, equity, cash))
+
+    def equity_series(self, run_id: int, max_points: int = 600) -> list[dict[str, Any]]:
+        """Oldest first, thinned evenly so a long run still draws quickly; the first and last points are kept."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT time, equity, cash FROM equity WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+        step = max(1, -(-len(rows) // max_points))
+        picked = rows[::step]
+        if rows and picked[-1] is not rows[-1]:
+            picked.append(rows[-1])
+        return [{"time": row["time"], "equity": row["equity"], "cash": row["cash"]} for row in picked]
+
+    def equity_extremes(self, run_id: int) -> tuple[float, float]:
+        """(peak equity, max drawdown as a fraction <= 0) over the whole run."""
+        peak, drawdown = 0.0, 0.0
+        with closing(self._connect()) as conn:
+            for row in conn.execute("SELECT equity FROM equity WHERE run_id = ? ORDER BY id", (run_id,)):
+                peak = max(peak, row[0])
+                if peak > 0:
+                    drawdown = min(drawdown, row[0] / peak - 1)
+        return peak, drawdown
+
+    def list_runs(self) -> list[dict[str, Any]]:
+        """Every run, newest first, with its latest saved equity and trade counts."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT r.*, "
+                "(SELECT COUNT(*) FROM trades t WHERE t.run_id = r.id) AS trade_count, "
+                "(SELECT COUNT(*) FROM trades t WHERE t.run_id = r.id AND t.side = 'SELL') AS closed, "
+                "(SELECT COUNT(*) FROM trades t WHERE t.run_id = r.id AND t.side = 'SELL' AND t.realized_pnl > 0) AS wins "
+                "FROM runs r ORDER BY r.id DESC"
+            ).fetchall()
+        runs = []
+        for row in rows:
+            config = json.loads(row["config"])
+            state = json.loads(row["state"])
+            positions = state.get("positions", {})
+            invested = sum(float(p["quantity"]) * float(p["price"]) for p in positions.values())
+            starting = float(config.get("startingCash", 0))
+            equity = float(state.get("cash", starting)) + invested
+            runs.append({
+                "id": row["id"],
+                "status": row["status"],
+                "startedAt": row["started_at"],
+                "endedAt": row["ended_at"],
+                "startingCash": starting,
+                "equity": equity,
+                "returnPct": equity / starting - 1 if starting else None,
+                "realizedPnl": float(state.get("realizedPnl", 0)),
+                "openPositions": len(positions),
+                "trades": row["trade_count"],
+                "closed": row["closed"],
+                "wins": row["wins"],
+                "includeStocks": config.get("includeStocks"),
+                "includeCrypto": config.get("includeCrypto"),
+                "maxPositions": config.get("maxPositions"),
+            })
+        return runs

@@ -64,6 +64,7 @@ class PaperBotStartRequest(BaseModel):
     intervalSeconds: int = Field(10, ge=10, le=3600)
     includeStocks: bool = True
     includeCrypto: bool = True
+    blockedSymbols: list[str] = Field(default_factory=list, max_length=50)
 
 
 @router.get("/bot/status")
@@ -73,9 +74,34 @@ async def get_paper_bot_status():
 
 
 @router.get("/bot/trades")
-async def get_paper_bot_trades(limit: int = Query(500, ge=1, le=5000), run_id: int | None = Query(None, alias="runId")):
+async def get_paper_bot_trades(
+    limit: int = Query(25, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
+    run_id: int | None = Query(None, alias="runId"),
+    side: str | None = Query(None, pattern="^(BUY|SELL)$"),
+    asset_type: str | None = Query(None, alias="assetType", pattern="^(STOCK|CRYPTO)$"),
+    q: str | None = Query(None, max_length=12, description="Symbol search"),
+):
     """Saved paper trades across all runs, newest first, with the reason for each one."""
-    return paper_trading_bot.list_trades(limit, run_id)
+    return paper_trading_bot.trades_page(limit, offset, run_id, side, asset_type, q)
+
+
+@router.get("/bot/events")
+async def get_paper_bot_events(limit: int = Query(200, ge=1, le=1000)):
+    """Activity log of the current run, newest first."""
+    return paper_trading_bot.list_events(limit)
+
+
+@router.get("/bot/equity")
+async def get_paper_bot_equity(run_id: int | None = Query(None, alias="runId")):
+    """Saved equity snapshots for the equity curve; defaults to the current run."""
+    return paper_trading_bot.equity_series(run_id)
+
+
+@router.get("/bot/runs")
+async def get_paper_bot_runs():
+    """Every saved run with its result, newest first."""
+    return paper_trading_bot.list_runs()
 
 
 @router.post("/bot/start")
@@ -88,6 +114,7 @@ async def start_paper_bot(request: PaperBotStartRequest):
             interval_seconds=request.intervalSeconds,
             include_stocks=request.includeStocks,
             include_crypto=request.includeCrypto,
+            blocked_symbols=set(request.blockedSymbols),
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error

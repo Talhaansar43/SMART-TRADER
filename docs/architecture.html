@@ -185,7 +185,7 @@
       <div class="row-label">Pages (App Router)</div>
       <div class="grid g5">
         <div class="node" id="p-portfolio" data-c="sky" data-link="r-portfolio,r-trades"><h4>Portfolio</h4><p><code>/portfolio</code><br>Holdings, P&amp;L and trade history.</p></div>
-        <div class="node" id="p-trades" data-c="sky" data-link="r-trades"><h4>Trades</h4><p><code>/trades</code><br>Order form, order history and the paper-bot panel.</p></div>
+        <div class="node" id="p-trades" data-c="sky" data-link="r-trades"><h4>Trades</h4><p><code>/trades</code><br>Paper account desk: KPIs, equity curve, positions, saved trade history with reasons.</p></div>
         <div class="node" id="p-dashboard" data-c="sky" data-link="r-market"><h4>Dashboard</h4><p><code>/dashboard</code><br>SPY, QQQ, DIA and IWM trends with a 1D to 1Y range filter.</p></div>
         <div class="node" id="p-market" data-c="sky" data-link="r-market"><h4>Market</h4><p><code>/market</code><br>Quote lookup and stock search.</p></div>
         <div class="node" id="p-analysis" data-c="sky" data-link="r-analysis"><h4>Analysis</h4><p><code>/analysis</code><br>Technicals, KPIs and news for one symbol.</p></div>
@@ -208,7 +208,7 @@
       <div class="tag">Services <em><code>backend/app/services</code></em></div>
       <div class="grid g4">
         <div class="node dim" id="s-db" data-c="am" data-link="x-postgres:dashed"><h4>database.py + models <span class="chip off">UNUSED</span></h4><p>SQLAlchemy engine and session. Tables defined for User, Portfolio, Holding and Trade, but no route queries them yet.</p></div>
-        <div class="node" id="s-bot" data-c="am" data-link="s-market,x-sp500"><h4>paper_trading_bot.py <span class="chip sim">SIM</span></h4><p>Background asyncio scanner running a trend-breakout strategy (<code>trend_strategy.py</code>). Checks 8 symbols every 10 s across 503 stocks and 18 crypto pairs. Account, trades and reasons saved in SQLite.</p></div>
+        <div class="node" id="s-bot" data-c="am" data-link="s-market,x-sp500"><h4>paper_trading_bot.py <span class="chip sim">SIM</span></h4><p>Background asyncio scanner running a trend-breakout strategy, with every buy proposal checked by <code>paper_risk.py</code>. Configurable blocklist, protected cash, per-position cap and daily order limit. Account, trades and reasons saved in SQLite.</p></div>
         <div class="node" id="s-market" data-c="am" data-link="x-yahoo,x-finnhub,x-sec,x-news,x-redis:dashed"><h4>market_service.py <span class="chip live">LIVE</span></h4><p>Quotes, daily candles, fundamentals, news and search. Optional Redis cache (300 s). Mock data only when a caller allows it.</p></div>
         <div class="node" id="s-strategy" data-c="am"><h4>strategy_service.py <span class="chip live">LIVE</span></h4><p>SMA 20/50 crossover signal, RSI, MACD, Bollinger and OBV analytics, plus financial KPI builders. Pure functions, no I/O.</p></div>
       </div>
@@ -318,24 +318,24 @@
 
   <div class="band-title">A · Start-up <span>when you press Start, and again after every restart</span></div>
   <div class="steps">
-    <div class="step"><div class="n">1</div><h5>Set the account in the UI</h5><p>Starting cash (default $1,000), max positions, tick interval, stocks and/or crypto.</p></div>
+    <div class="step"><div class="n">1</div><h5>Set the account and limits</h5><p>Starting cash, max positions, tick interval, markets and optional blocked symbols.</p></div>
     <div class="step"><div class="n">2</div><h5><code>POST /api/trades/bot/start</code></h5><p>Pydantic validates the request, a new run is saved in SQLite, then a background asyncio task starts.</p></div>
     <div class="step"><div class="n">3</div><h5>Load the universe</h5><p>SPY and BTC first (market filters), then 17 more crypto pairs and the S&amp;P 500 list from a GitHub CSV.</p></div>
     <div class="step"><div class="n">4</div><h5>Resume after a restart</h5><p>On app start, <code>restore()</code> reloads the last run's cash, positions and cursor and continues if it was running.</p></div>
   </div>
 
-  <div class="band-title">B · Every tick <span>10 s by default, about 66 ticks (11+ min) per full pass</span></div>
+  <div class="band-title">B · Every tick <span>10 s by default, about 6 ticks (about a minute) per full pass</span></div>
   <div class="steps">
-    <div class="step"><div class="n">5</div><h5>Take the next 8 symbols</h5><p>A cursor walks the list so provider rate limits are respected.</p></div>
-    <div class="step"><div class="n">6</div><h5>Fetch 420 days of bars</h5><p>Yahoo Finance, 8 threads in parallel. Finnhub is skipped because candles return 403.</p></div>
+    <div class="step"><div class="n">5</div><h5>Pick the symbols to read</h5><p>The next slice of the list plus every open position. Stocks are skipped while the US market is closed, and the batch halves if reads start failing.</p></div>
+    <div class="step"><div class="n">6</div><h5>Fetch 420 days of bars</h5><p>Yahoo Finance over one pooled HTTPS session (about 90 ms per call instead of 900 ms), 12 threads. Finnhub is skipped because candles return 403.</p></div>
     <div class="step"><div class="n">7</div><h5>Compute indicators</h5><p><code>trend_strategy.py</code>: 55-day high, 20-day low, 200-day average, ATR and 6-month momentum.</p></div>
-    <div class="step"><div class="n">8</div><h5>Exits now, entries at pass end</h5><p>Held symbols are checked for exits as scanned. Breakout candidates are ranked and bought when the pass completes.</p></div>
+    <div class="step"><div class="n">8</div><h5>Rank and risk-check buys</h5><p>Held symbols are checked for exits as scanned. Each buy candidate gets a separate PASS/BLOCK verdict before entry; risk-reducing sells are never blocked by buy limits.</p></div>
     <div class="step"><div class="n">9</div><h5>Save and log</h5><p>Each trade and the new account state commit in one transaction, with the reason in plain language.</p></div>
     <div class="step"><div class="n">10</div><h5>UI polls every 3 s</h5><p><code>GET /bot/status</code> feeds the account, positions, trade history, reasons and log.</p></div>
   </div>
 
   <div class="rules">
-    <div class="rule" style="--c:#059669"><h5>BUY</h5><p>Close above the 55-day high and the 200-day average, positive 6-month momentum, and the market filter (SPY or BTC above its 200-day average) is on. Strongest momentum first. Risk 1.5% of equity per trade, stop 2 ATR below entry, at most 20% of equity per position.</p></div>
+    <div class="rule" style="--c:#059669"><h5>BUY</h5><p>Close above the 55-day high and the 200-day average, positive 6-month momentum, and the market filter (SPY or BTC above its 200-day average) is on. Strongest momentum first. Risk 1.5% of equity per trade, stop 2 ATR below entry, at most 20% per position. A separate gate enforces a 5% cash buffer, $5 minimum order, 12 orders per UTC day and the user's blocked-symbol list.</p></div>
     <div class="rule" style="--c:#dc2626"><h5>SELL</h5><p>Close below the 20-day low (trend ended) or at or below the protective stop. The whole position is sold and the realized P&amp;L is saved with the reason.</p></div>
     <div class="rule" style="--c:#64748b"><h5>HOLD</h5><p>Anything else. Winners are not capped, so a few big trends pay for many small stops (about one in three trades wins in backtests).</p></div>
   </div>
@@ -354,7 +354,7 @@
       <tr><td>Dashboard market overview</td><td><span class="chip live">LIVE</span></td><td>Four benchmark ETFs from <code>/api/market/history</code>; the range selector recalculates returns and volatility client-side.</td></tr>
       <tr><td>Paper trading bot</td><td><span class="chip sim">SIM</span></td><td>Real signals, simulated fills. Cash, positions, trades and reasons are saved to SQLite and survive restarts; the run resumes automatically.</td></tr>
       <tr><td>Portfolio summary, holdings, capital</td><td><span class="chip mock">MOCK</span></td><td>Hard-coded dictionaries in <code>routes/portfolio.py</code>.</td></tr>
-      <tr><td>Trade history, performance, place-order, cancel</td><td><span class="chip mock">MOCK</span></td><td>Place-order returns a fake PENDING order and writes nothing. The order form is a UI shell.</td></tr>
+      <tr><td>Trade history, performance, place-order, cancel</td><td><span class="chip mock">MOCK</span></td><td>Hard-coded sample endpoints that no page uses any more. Place-order returns a fake PENDING order and writes nothing.</td></tr>
       <tr><td>AI suggestions, rebalance, weekly plan, risk</td><td><span class="chip mock">MOCK</span></td><td>Static responses. OpenAI and LangChain are mentioned in comments but not imported.</td></tr>
       <tr><td>Database</td><td><span class="chip off">NOT WIRED</span></td><td>SQLAlchemy models exist and <code>get_db</code> is injected, but no query runs.</td></tr>
       <tr><td>Authentication</td><td><span class="chip miss">MISSING</span></td><td>JWT settings exist. No auth routes, and the 401 handler redirects to <code>/auth/login</code>, which has no page.</td></tr>
@@ -377,7 +377,7 @@
     <li><b><code>backend/app/services/trend_strategy.py</code> and <code>bot_store.py</code></b><span>The strategy rules and the SQLite history. Backtest: <code>backend/scripts/backtest_trend.py</code>.</span></li>
     <li><b><code>frontend/lib/api-client.ts</code> and <code>hooks.ts</code></b><span>How pages talk to the API.</span></li>
     <li><b><code>frontend/app/*/page.tsx</code></b><span>The five pages. Analysis is the largest.</span></li>
-    <li><b><code>frontend/components/trades/paper-trading-bot.tsx</code></b><span>The bot control panel and status polling.</span></li>
+    <li><b><code>frontend/components/trades/trading-desk.tsx</code> and <code>lib/paper-bot.ts</code></b><span>The Trades page desk and its React Query hooks (status, equity, trades, events, runs).</span></li>
   </ul>
   <div class="run">
     <div><b>Backend</b>cd backend
